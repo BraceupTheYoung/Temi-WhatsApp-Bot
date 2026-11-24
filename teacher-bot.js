@@ -69,10 +69,17 @@ if (!metaConfigured()) {
 // top of the per-user queue, so concurrent users can't fire simultaneously.
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const CHUNK_MIN_MS = 1200;
-const CHUNK_MAX_MS = 1500;
-const HUMAN_MIN_MS = 500;
-const HUMAN_MAX_MS = 1000;
+// Feature switches. All OFF by default: with no change to .env the bot
+// behaves exactly as before. Turn one on in .env, then: pm2 restart temi --update-env
+const FAST_PACING = process.env.FAST_PACING === "on";             // Change 2
+const NEXT_BUTTONS = process.env.NEXT_BUTTONS === "on";           // Change 1
+const NEXT_COURSE_BUTTON = process.env.NEXT_COURSE_BUTTON === "on"; // Change 4
+const MORE_COURSES_URL = process.env.MORE_COURSES_URL || "";      // Change 4 (all courses done)
+
+const CHUNK_MIN_MS = Number(process.env.CHUNK_MIN_MS) || 1200;
+const CHUNK_MAX_MS = Number(process.env.CHUNK_MAX_MS) || 1500;
+const HUMAN_MIN_MS = Number(process.env.HUMAN_MIN_MS) || 500;
+const HUMAN_MAX_MS = Number(process.env.HUMAN_MAX_MS) || 1000;
 
 const randomChunkDelay = () =>
   Math.floor(CHUNK_MIN_MS + Math.random() * (CHUNK_MAX_MS - CHUNK_MIN_MS));
@@ -95,6 +102,28 @@ const enqueueGlobalSend = (fn) => {
   const next = globalSendChain.catch(() => {}).then(fn);
   globalSendChain = next.catch(() => {});
   return next;
+};
+
+// Change 2. One place that decides WHERE the pause happens.
+// FAST_PACING off (old way): the pause sits INSIDE the shared line, so every
+// teacher waits behind everyone else's pauses.
+// FAST_PACING on: each teacher pauses on their own, then only the quick
+// WhatsApp send itself goes through the shared line (order is kept).
+const pacedSend = (waitMs, label, sendFn) => {
+  const askedAt = Date.now();
+  const run = async () => {
+    const startedAt = Date.now();
+    const result = await sendFn();
+    console.log(`⏱️ ${label}: pause ${waitMs}ms, total wait ${startedAt - askedAt}ms, send took ${Date.now() - startedAt}ms`);
+    return result;
+  };
+  if (!FAST_PACING) {
+    return enqueueGlobalSend(async () => {
+      await humanPace(null, waitMs);
+      return run();
+    });
+  }
+  return delay(waitMs).then(() => enqueueGlobalSend(run));
 };
 
 // ---- Graph API sender ----
@@ -238,10 +267,8 @@ const markAsRead = async (messageId) => {
 // NOTE: uses bracket access to avoid matching the automated
 // message.reply( -> pacedReply(message, migration below.
 const pacedReply = async (message, content, pace = "human", _options) => {
-  return enqueueGlobalSend(async () => {
-    const waitMs = pace === "chunk" ? randomChunkDelay() : randomHumanDelay();
-    console.log(`⏳ Pacing (${pace}): waiting ${(waitMs / 1000).toFixed(1)}s...`);
-    await humanPace(message, waitMs);
+  const waitMs = pace === "chunk" ? randomChunkDelay() : randomHumanDelay();
+  return pacedSend(waitMs, `text(${pace})`, async () => {
     console.log(`📤 Text to ${message.from}: ${(String(content) || "").length} chars`);
     return await sendTextTo(message.from, content);
   });
@@ -285,10 +312,7 @@ const interactiveFooter = (footer) => {
 
 // Same global queue, human pacing, and graphSend path as pacedReply.
 const interactiveSend = (to, payload, label) =>
-  enqueueGlobalSend(async () => {
-    const waitMs = randomHumanDelay();
-    console.log(`⏳ Pacing (human): waiting ${(waitMs / 1000).toFixed(1)}s...`);
-    await humanPace({ from: to }, waitMs);
+  pacedSend(randomHumanDelay(), `interactive(${label})`, async () => {
     console.log(`📤 ${label} to ${to}`);
     return await graphSend({ to, type: "interactive", interactive: payload }, label);
   });
@@ -399,8 +423,15 @@ const sendCtaUrlTo = async (to, { body, displayText, url, header, footer } = {})
 const KNOWN_INTERACTIVE_IDS = new Set([
   "ai-tools", "continue", "lesson-planning", "terms_agree", "terms_decline", "quiz", "menu",
 ]);
+// Change 1. A Next button id looks like  next|<moduleId>|<slideNumber>
+// so an old button from an earlier step can be told apart from the latest one.
+const NEXT_ID_PREFIX = "next|";
+const makeNextId = (moduleId, slideIndex) => `${NEXT_ID_PREFIX}${moduleId}|${slideIndex}`;
+const isNextId = (id) => typeof id === "string" && id.startsWith(NEXT_ID_PREFIX);
+
 const isInteractiveIdAllowed = (id, state) => {
   if (id === "menu") return true;
+  if (isNextId(id)) return state.stage === STAGES.LEARNING;
   if (id === "ai-tools" || id === "continue" || id === "lesson-planning") return state.stage === STAGES.MAIN_MENU;
   if (id === "terms_agree" || id === "terms_decline") {
     return (state.stage === STAGES.WELCOME && state.welcomeStep === "await_terms") ||
@@ -434,12 +465,11 @@ const resolveMediaPath = (media) => {
 };
 
 const sendMedia = async (message, media, options = {}, pace = "human") => {
-  return enqueueGlobalSend(async () => {
-    const waitMs = pace === "chunk" ? randomChunkDelay() : randomHumanDelay();
+  const waitMs = pace === "chunk" ? randomChunkDelay() : randomHumanDelay();
+  return pacedSend(waitMs, `media(${pace})`, async () => {
     const filePath = resolveMediaPath(media);
     const caption = options?.caption || "";
     console.log(`📤 Media send: file=${filePath || media?.filename || "?"} caption=${caption.length} chars (pacing ${pace} ${(waitMs / 1000).toFixed(1)}s)`);
-    await humanPace(message, waitMs);
     if (!filePath) {
       console.log("📤 Media file not found, falling back to caption/text only");
       if (caption) return await sendTextTo(message.from, caption);
@@ -1284,6 +1314,39 @@ const sendMainMenu = async (message, { leadText = "" } = {}) => {
   }
 };
 
+// Change 4. After a course (and feedback or SKIP) offer the next course as a
+// button inside WhatsApp. If every course is done, send a link instead.
+const offerNextCourse = async (message, { leadText = "" } = {}) => {
+  if (!NEXT_COURSE_BUTTON) return sendMainMenu(message, { leadText });
+  const userId = message.from;
+  const state = getUserState(userId);
+  try {
+    const doneIds = new Set((usersDB[userId]?.certificateRequests || []).map((c) => c.topicId).filter(Boolean));
+    if (state.currentTopic) doneIds.add(state.currentTopic); // the course just finished
+    const remaining = getMainMenu().options.filter((o) => o.id !== "continue" && !doneIds.has(o.id));
+    if (remaining.length > 0) {
+      const next = remaining[0];
+      return await sendButtonsTo(userId, {
+        body: withLeadText(leadText, `Ready for another course? 📚\n\n*${next.label}*\n${next.description}`),
+        buttons: [
+          { id: next.id, title: next.buttonTitle || next.label },
+          { id: "menu", title: "Main Menu" },
+        ],
+      });
+    }
+    if (MORE_COURSES_URL) {
+      return await sendCtaUrlTo(userId, {
+        body: withLeadText(leadText, "You have finished every course on Témí so far. 🎉\n\nMore courses are on our website."),
+        displayText: "See More Courses",
+        url: MORE_COURSES_URL,
+      });
+    }
+  } catch (e) {
+    console.error("Next course button failed, falling back to main menu:", e?.message || e);
+  }
+  return sendMainMenu(message, { leadText });
+};
+
 const handleMainMenu = async (message) => {
   const userId = message.from;
   const msg = (message.body || "").toLowerCase();
@@ -1594,6 +1657,16 @@ const buildQuizPromptBody = (text) => {
   return `${cleaned}\n\nReady for your quiz?`;
 };
 
+// Change 1. Removes typed "Reply NEXT ..." lines from lesson text when the
+// Next button is shown, so the teacher is not told two different things.
+const stripTypedNextPrompt = (text) =>
+  String(text || "")
+    .split("\n")
+    .filter((line) => !/^\s*(?:Reply|Type|Send)\s+\*?NEXT\*?(?!\s*TOOL)\b/i.test(line))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
 const sendSlide = async (message, state, slide) => {
   const userId = message.from;
 
@@ -1628,6 +1701,28 @@ const sendSlide = async (message, state, slide) => {
   const textChunks = Array.isArray(slide.text) ? slide.text : [slide.text];
   const originalText = textChunks.join("\n\n").replace("{name}", getDisplayName(userId));
 
+  // Change 1: Next button (only when switched on, and never on the quiz-intro
+  // slide or slides that already carry their own typed buttons).
+  const slideIndex = state.currentModule?.slides ? state.currentModule.slides.indexOf(slide) : -1;
+  const showNext = NEXT_BUTTONS && slideIndex >= 0 && !slide.buttons && !isQuizIntroSlide(slide);
+  const nextId = showNext ? makeNextId(state.currentModule.id, slideIndex) : null;
+  const somethingFollowsText = Boolean((sendAudio && slide.audio) || slide.media);
+  let nextButtonSent = false;
+  const sendNextButtons = async (body) => {
+    try {
+      await sendButtonsTo(userId, {
+        body,
+        buttons: [
+          { id: nextId, title: "Next" },
+          { id: "menu", title: "Main Menu" },
+        ],
+      });
+      return true;
+    } catch (e) {
+      console.error("Next buttons failed, falling back to text:", e?.message || e);
+      return await safeReply(`${body}\n\nReply *NEXT* to continue or *MENU* to go back to the menu.`);
+    }
+  };
   if (sendText && isQuizIntroSlide(slide)) {
     try {
       await sendButtonsTo(userId, {
@@ -1643,10 +1738,23 @@ const sendSlide = async (message, state, slide) => {
       if (!ok) return;
     }
   } else if (sendText) {
-    for (const chunk of textChunks) {
-      let text = chunk.replace("{name}", getDisplayName(userId));
-      const ok = await safeReply(text);
-      if (!ok) return; // page dead - stop, don't pile on more sends
+    const pieces = textChunks
+      .map((chunk) => chunk.replace("{name}", getDisplayName(userId)))
+      .map((text) => (showNext ? stripTypedNextPrompt(text) : text))
+      .filter((text) => !showNext || text);
+    for (let i = 0; i < pieces.length; i++) {
+      const text = pieces[i];
+      const isLast = i === pieces.length - 1;
+      // When nothing else follows, the last piece of text carries the buttons
+      // itself, so a slide costs no extra message.
+      if (showNext && isLast && !somethingFollowsText && text.length <= LIMITS.BODY) {
+        const ok = await sendNextButtons(text);
+        if (!ok) return;
+        nextButtonSent = true;
+      } else {
+        const ok = await safeReply(text);
+        if (!ok) return; // page dead - stop, don't pile on more sends
+      }
     }
   }
 
@@ -1682,6 +1790,10 @@ const sendSlide = async (message, state, slide) => {
   if (slide.buttons) {
     await safeReply("What would you like to do next?\n\nReply with *1* to continue or *2* to go back.");
   }
+
+  if (showNext && !nextButtonSent) {
+    await sendNextButtons("Tap *Next* when you are ready.");
+  }
 };
 
 // Start (or restart) the quiz for a module. Centralised so typed QUIZ and
@@ -1716,10 +1828,28 @@ const slideInvitesQuiz = (slide) => {
 
 const handleLearning = async (message) => {
   const userId = message.from;
-  const userInput = (message.body || "").toLowerCase().trim();
+  let userInput = (message.body || "").toLowerCase().trim();
   const state = getUserState(userId);
   const topic = getTopic(state.currentTopic);
   const module = state.currentModule;
+
+  // Change 1: a tap on a Next button arrives as  next|<moduleId>|<slideNumber>.
+  const tappedId = (message.body || "").trim();
+  if (isNextId(tappedId)) {
+    const [, tappedModule, tappedSlide] = tappedId.split("|");
+    const slideNo = Number(tappedSlide);
+    const sameModule = Boolean(module) && tappedModule === module.id;
+    if (sameModule && slideNo === state.currentSlide) {
+      userInput = "next"; // fresh button: treat exactly like typing NEXT
+    } else if (sameModule && slideNo === state.currentSlide - 1) {
+      // Quick double tap: the first tap already moved on. Stay quiet.
+      console.log(`⏭️ Ignoring repeat tap of Next button for step ${slideNo + 1}`);
+      return;
+    } else {
+      await pacedReply(message, "That Next button is from an earlier step. Please tap Next on my latest message, or type *MENU*.");
+      return;
+    }
+  }
   
   if (userInput === "menu" || userInput === "back to main menu") {
     state.stage = STAGES.MAIN_MENU;
@@ -1961,10 +2091,10 @@ const handleCompleted = async (message) => {
     } catch (e) {
       console.error("Certificate generation failed:", e);
       state.awaitingCertConfirm = false;
-      state.stage = STAGES.AWAITING_FEEDBACK;
-      await sendFeedbackPrompt(message, {
-        leadText: `✅ *Certificate Request Saved!*\n\nName: ${certName}\n\nSorry, auto-generation failed — we will send it manually soon! 📧`,
-      });
+      // Stay on this stage so typing DONE again simply retries (in the
+      // feedback stage, DONE would have been saved as feedback text).
+      state.stage = STAGES.COMPLETED;
+      await pacedReply(message, "⚠️ Sorry, I could not create your certificate just now. Your progress is safe.\n\nPlease reply *DONE* to try again in a minute, or *MENU* for the main menu.");
     }
   };
 
@@ -2145,7 +2275,7 @@ const handleFeedback = async (message) => {
   }
   if (userInput === "skip" || userInput === "no" || userInput === "n") {
     state.stage = STAGES.MAIN_MENU;
-    await sendMainMenu(message, {
+    await offerNextCourse(message, {
       leadText: "No problem — thank you for completing the course! 🙏",
     });
     return;
@@ -2161,7 +2291,7 @@ const handleFeedback = async (message) => {
   usersDB[userId].feedback = { text: rawInput.slice(0, 1000), at: new Date().toISOString() };
   saveData();
   state.stage = STAGES.MAIN_MENU;
-  await sendMainMenu(message, {
+  await offerNextCourse(message, {
     leadText: "Thank you so much for your feedback! 🙏 It helps us make *Témí* better for teachers like you. 💛",
   });
 };
@@ -2273,7 +2403,7 @@ const handleIncomingMessage = async (message) => {
     // after the cold-user gate, so a cold tap stays silent like typed text.
     if (message.rawType === "interactive") {
       const interactiveId = rawBody.trim();
-      if (!KNOWN_INTERACTIVE_IDS.has(interactiveId)) {
+      if (!KNOWN_INTERACTIVE_IDS.has(interactiveId) && !isNextId(interactiveId)) {
         await pacedReply(message, "Sorry, I didn't recognise that option. Please choose one from the list or type your answer.");
         return;
       }
