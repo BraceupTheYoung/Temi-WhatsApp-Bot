@@ -74,6 +74,7 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 const FAST_PACING = process.env.FAST_PACING === "on";             // Change 2
 const NEXT_BUTTONS = process.env.NEXT_BUTTONS === "on";           // Change 1
 const NEXT_COURSE_BUTTON = process.env.NEXT_COURSE_BUTTON === "on"; // Change 4
+const MORE_BUTTONS = process.env.MORE_BUTTONS === "on";           // Change 5 (buttons on the remaining typed screens)
 const MORE_COURSES_URL = process.env.MORE_COURSES_URL || "";      // Change 4 (all courses done)
 
 const CHUNK_MIN_MS = Number(process.env.CHUNK_MIN_MS) || 1200;
@@ -422,6 +423,8 @@ const sendCtaUrlTo = async (to, { body, displayText, url, header, footer } = {})
 // untouched by this guard.
 const KNOWN_INTERACTIVE_IDS = new Set([
   "ai-tools", "continue", "lesson-planning", "terms_agree", "terms_decline", "quiz", "menu",
+  // Change 5 (MORE_BUTTONS): these ids are the same words a teacher could type.
+  "next_tool", "done", "retake", "yes", "share", "skip", "start",
 ]);
 // Change 1. A Next button id looks like  next|<moduleId>|<slideNumber>
 // so an old button from an earlier step can be told apart from the latest one.
@@ -432,7 +435,13 @@ const isNextId = (id) => typeof id === "string" && id.startsWith(NEXT_ID_PREFIX)
 const isInteractiveIdAllowed = (id, state) => {
   if (id === "menu") return true;
   if (isNextId(id)) return state.stage === STAGES.LEARNING;
+  if (id === "continue" && state.stage === STAGES.WELCOME && state.welcomeStep === "await_resume_choice") return true;
   if (id === "ai-tools" || id === "continue" || id === "lesson-planning") return state.stage === STAGES.MAIN_MENU;
+  if (id === "next_tool" || id === "done" || id === "retake") return state.stage === STAGES.COMPLETED;
+  if (id === "yes") return state.stage === STAGES.COMPLETED && !!state.awaitingCertConfirm;
+  if (id === "share") return state.stage === STAGES.COMPLETED || state.stage === STAGES.AWAITING_FEEDBACK;
+  if (id === "skip") return state.stage === STAGES.AWAITING_FEEDBACK;
+  if (id === "start") return state.stage === STAGES.TOPIC_INTRO;
   if (id === "terms_agree" || id === "terms_decline") {
     return (state.stage === STAGES.WELCOME && state.welcomeStep === "await_terms") ||
       (state.stage === STAGES.REGISTRATION && state.regField === "terms");
@@ -807,7 +816,22 @@ const sendReturningUserMenu = async (message) => {
   state.stage = STAGES.WELCOME;
   state.welcomeStep = "await_resume_choice";
   state.regField = null;
-  await pacedReply(message, buildReturningUserMessage(userId));
+  const card = buildReturningUserMessage(userId);
+  if (MORE_BUTTONS) {
+    const body = card.split("\n\nReply CONTINUE")[0] + "\n\nTap a button to carry on.";
+    if (body.length <= LIMITS.BODY) {
+      await sendChoice(message, {
+        body,
+        buttons: [
+          { id: "continue", title: "Continue" },
+          { id: "menu", title: "Main Menu" },
+        ],
+        fallback: card,
+      });
+      return;
+    }
+  }
+  await pacedReply(message, card);
 };
 
 // FIX 3 — pick up exactly where the user left off:
@@ -1240,6 +1264,17 @@ const sendTermsPrompt = async (message, prefix = "") => {
   }
 };
 
+// Change 5 (MORE_BUTTONS). One short message with up to 3 buttons. If WhatsApp
+// refuses it, the typed version is sent instead so a teacher is never stranded.
+const sendChoice = async (message, { body, buttons, fallback }) => {
+  try {
+    return await sendButtonsTo(message.from, { body, buttons });
+  } catch (e) {
+    console.error("Choice buttons failed, falling back to text:", e?.message || e);
+    return await pacedReply(message, fallback || body);
+  }
+};
+
 // Feedback prompt after a certificate: tappable form link, with the original
 // text message (including the raw URL) as the fallback.
 // `leadText` folds the post-certificate MENU/SHARE hint (or the generation
@@ -1249,16 +1284,29 @@ const FEEDBACK_FALLBACK = `💬 *One last thing — how was your experience?*\n\
 const withLeadText = (leadText, body) =>
   leadText ? `${leadText}\n\n${body}` : body;
 
+const FEEDBACK_BODY_BUTTONS = "💬 *One last thing — how was your experience?*\n\nType your feedback here, or use the form.";
 const sendFeedbackPrompt = async (message, { leadText = "" } = {}) => {
   try {
     await sendCtaUrlTo(message.from, {
-      body: withLeadText(leadText, FEEDBACK_BODY),
+      body: withLeadText(leadText, MORE_BUTTONS ? FEEDBACK_BODY_BUTTONS : FEEDBACK_BODY),
       displayText: "Give Feedback",
       url: FEEDBACK_FORM_URL,
     });
   } catch (e) {
     console.error("Feedback CTA failed, falling back to text:", e?.message || e);
     await pacedReply(message, withLeadText(leadText, FEEDBACK_FALLBACK));
+  }
+  if (MORE_BUTTONS) {
+    // The link button cannot share a message with reply buttons, so these follow.
+    await sendChoice(message, {
+      body: "Or tap *Skip* to continue.",
+      buttons: [
+        { id: "skip", title: "Skip" },
+        { id: "share", title: "Share" },
+        { id: "menu", title: "Main Menu" },
+      ],
+      fallback: "Or type *SKIP* to continue, *SHARE* to share with colleagues, or *MENU* for the main menu.",
+    });
   }
 };
 
@@ -1335,11 +1383,13 @@ const offerNextCourse = async (message, { leadText = "" } = {}) => {
       });
     }
     if (MORE_COURSES_URL) {
-      return await sendCtaUrlTo(userId, {
+      await sendCtaUrlTo(userId, {
         body: withLeadText(leadText, "You have finished every course on Témí so far. 🎉\n\nMore courses are on our website."),
         displayText: "See More Courses",
         url: MORE_COURSES_URL,
       });
+      // The link button cannot carry a Main Menu button, so the menu follows.
+      return await sendMainMenu(message);
     }
   } catch (e) {
     console.error("Next course button failed, falling back to main menu:", e?.message || e);
@@ -1452,10 +1502,21 @@ const handleMainMenu = async (message) => {
     const introMediaPath = topicId === "ai-tools"
       ? path.join(MEDIA_DIR, "tools list  intro.jpeg")
       : null;
+    const introTail = MORE_BUTTONS ? "" : "\n\nReply with *1* to start or *2* to go back.";
     if (introMediaPath && fs.existsSync(introMediaPath)) {
-      await sendImageFile(message, introMediaPath, introText + "\n\nReply with *1* to start or *2* to go back.");
+      await sendImageFile(message, introMediaPath, introText + introTail);
     } else {
-      await pacedReply(message, introText + "\n\nReply with *1* to start or *2* to go back.");
+      await pacedReply(message, introText + introTail);
+    }
+    if (MORE_BUTTONS) {
+      await sendChoice(message, {
+        body: "Ready to begin?",
+        buttons: [
+          { id: "start", title: "Start Course" },
+          { id: "menu", title: "Main Menu" },
+        ],
+        fallback: "Reply with *1* to start or *2* to go back.",
+      });
     }
   } else {
     await pacedReply(message, "Please select a valid option (1-" + mainMenu.options.length + ").");
@@ -1607,7 +1668,19 @@ const handleTopicIntro = async (message) => {
   } else {
     const quickResponse = getQuickResponse(userInput);
     if (quickResponse) {
-      await pacedReply(message, `${quickResponse}\n\nReply with *1* to start or *2* to go back.`);
+      if (MORE_BUTTONS) {
+        await pacedReply(message, quickResponse);
+        await sendChoice(message, {
+          body: "Ready to begin?",
+          buttons: [
+            { id: "start", title: "Start Course" },
+            { id: "menu", title: "Main Menu" },
+          ],
+          fallback: "Reply with *1* to start or *2* to go back.",
+        });
+      } else {
+        await pacedReply(message, `${quickResponse}\n\nReply with *1* to start or *2* to go back.`);
+      }
       return;
     }
   }
@@ -1637,7 +1710,18 @@ const handleTopicIntro = async (message) => {
     await sendSlide(message, state, firstModule.slides[0]);
   } else {
     // Invalid input - ask again
-    await pacedReply(message, "Please reply with *1* to start or *2* to go back.");
+    if (MORE_BUTTONS) {
+      await sendChoice(message, {
+        body: "Tap *Start Course* to begin, or *Main Menu* to go back.",
+        buttons: [
+          { id: "start", title: "Start Course" },
+          { id: "menu", title: "Main Menu" },
+        ],
+        fallback: "Please reply with *1* to start or *2* to go back.",
+      });
+    } else {
+      await pacedReply(message, "Please reply with *1* to start or *2* to go back.");
+    }
   }
 };
 
@@ -1659,10 +1743,16 @@ const buildQuizPromptBody = (text) => {
 
 // Change 1. Removes typed "Reply NEXT ..." lines from lesson text when the
 // Next button is shown, so the teacher is not told two different things.
+// It also removes the same prompt when it sits at the end of a longer line
+// (for example "... ready for the Quiz! Reply *QUIZ* to take the Quiz! | Reply *MENU* ...").
 const stripTypedNextPrompt = (text) =>
   String(text || "")
     .split("\n")
-    .filter((line) => !/^\s*(?:Reply|Type|Send)\s+\*?NEXT\*?(?!\s*TOOL)\b/i.test(line))
+    .map((line) => {
+      const cut = line.replace(/\s*\|?\s*(?:Reply|Type|Send)\s+\*?(?:NEXT(?!\s*\*?TOOL)|QUIZ|MENU)\b.*$/i, "");
+      return cut === line ? line : (cut.trim() === "" ? null : cut);
+    })
+    .filter((line) => line !== null)
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -1705,7 +1795,9 @@ const sendSlide = async (message, state, slide) => {
   // slide or slides that already carry their own typed buttons).
   const slideIndex = state.currentModule?.slides ? state.currentModule.slides.indexOf(slide) : -1;
   const showNext = NEXT_BUTTONS && slideIndex >= 0 && !slide.buttons && !isQuizIntroSlide(slide);
-  const nextId = showNext ? makeNextId(state.currentModule.id, slideIndex) : null;
+  // The last step of a module that invites the quiz gets Take The Quiz instead of Next.
+  const quizLast = showNext && slideIndex === state.currentModule.slides.length - 1 && slideInvitesQuiz(slide);
+  const nextId = showNext ? (quizLast ? "quiz" : makeNextId(state.currentModule.id, slideIndex)) : null;
   const somethingFollowsText = Boolean((sendAudio && slide.audio) || slide.media);
   let nextButtonSent = false;
   const sendNextButtons = async (body) => {
@@ -1713,14 +1805,16 @@ const sendSlide = async (message, state, slide) => {
       await sendButtonsTo(userId, {
         body,
         buttons: [
-          { id: nextId, title: "Next" },
+          { id: nextId, title: quizLast ? "Take The Quiz" : "Next" },
           { id: "menu", title: "Main Menu" },
         ],
       });
       return true;
     } catch (e) {
       console.error("Next buttons failed, falling back to text:", e?.message || e);
-      return await safeReply(`${body}\n\nReply *NEXT* to continue or *MENU* to go back to the menu.`);
+      return await safeReply(quizLast
+        ? `${body}\n\nReply *QUIZ* to start the quiz or *MENU* to go back to the menu.`
+        : `${body}\n\nReply *NEXT* to continue or *MENU* to go back to the menu.`);
     }
   };
   if (sendText && isQuizIntroSlide(slide)) {
@@ -1792,7 +1886,7 @@ const sendSlide = async (message, state, slide) => {
   }
 
   if (showNext && !nextButtonSent) {
-    await sendNextButtons("Tap *Next* when you are ready.");
+    await sendNextButtons(quizLast ? "Ready for your quiz, Teacher? 🎯" : "Tap *Next* when you are ready, or type NEXT.");
   }
 };
 
@@ -2001,7 +2095,10 @@ const handleQuiz = async (message) => {
     const _isFinalModule = _quizModules.length > 0
       ? _quizModules[_quizModules.length - 1].id === module.id
       : module.id === "eduaide";
-    if (_isFinalModule) {
+    if (MORE_BUTTONS) {
+      // Buttons follow the result card, so no typed "Reply ..." lines here.
+      finalMessage = finalMessage.replace(/\n\n━+\n\n$/, "");
+    } else if (_isFinalModule) {
       finalMessage += `Reply *DONE* to see your certificate.\n`;
       finalMessage += `Reply *MENU* to go back to the main menu.`;
     } else {
@@ -2049,6 +2146,20 @@ const handleQuiz = async (message) => {
       } catch {}
     }
 
+    if (MORE_BUTTONS) {
+      await sendChoice(message, _isFinalModule
+        ? {
+            body: "You have completed every module! 🎓\n\nTap *Get Certificate* to receive your certificate.",
+            buttons: [{ id: "done", title: "Get Certificate" }, { id: "menu", title: "Main Menu" }],
+            fallback: "Reply *DONE* to see your certificate.\nReply *MENU* to go back to the main menu.",
+          }
+        : {
+            body: "Ready for the next module? Tap *Next Module* to continue.",
+            buttons: [{ id: "next_tool", title: "Next Module" }, { id: "menu", title: "Main Menu" }],
+            fallback: "Reply *NEXT TOOL* to continue to the next AI tool.\nReply *MENU* to go back to the main menu.",
+          });
+    }
+
     state.stage = STAGES.COMPLETED;
   }
 };
@@ -2086,7 +2197,7 @@ const handleCompleted = async (message) => {
       state.stage = STAGES.AWAITING_FEEDBACK;
       // MENU/SHARE hint + feedback prompt are one bubble (was two).
       await sendFeedbackPrompt(message, {
-        leadText: "Reply *MENU* for main menu 🏠\nReply *SHARE* to share with colleagues 📲",
+        leadText: MORE_BUTTONS ? "" : "Reply *MENU* for main menu 🏠\nReply *SHARE* to share with colleagues 📲",
       });
     } catch (e) {
       console.error("Certificate generation failed:", e);
@@ -2094,7 +2205,15 @@ const handleCompleted = async (message) => {
       // Stay on this stage so typing DONE again simply retries (in the
       // feedback stage, DONE would have been saved as feedback text).
       state.stage = STAGES.COMPLETED;
-      await pacedReply(message, "⚠️ Sorry, I could not create your certificate just now. Your progress is safe.\n\nPlease reply *DONE* to try again in a minute, or *MENU* for the main menu.");
+      if (MORE_BUTTONS) {
+        await sendChoice(message, {
+          body: "⚠️ Sorry, I could not create your certificate just now. Your progress is safe.\n\nTap *Try Again* in a minute, or go back to the main menu.",
+          buttons: [{ id: "done", title: "Try Again" }, { id: "menu", title: "Main Menu" }],
+          fallback: "⚠️ Sorry, I could not create your certificate just now. Your progress is safe.\n\nPlease reply *DONE* to try again in a minute, or *MENU* for the main menu.",
+        });
+      } else {
+        await pacedReply(message, "⚠️ Sorry, I could not create your certificate just now. Your progress is safe.\n\nPlease reply *DONE* to try again in a minute, or *MENU* for the main menu.");
+      }
     }
   };
 
@@ -2136,7 +2255,7 @@ const handleCompleted = async (message) => {
   }
   
   // Handle "next tool" or "next" - go to next module
-  if (userInput === "next tool" || userInput === "next" || userInput === "finished" || userInput === "all done" || userInput === "completed" || userInput === "i am done" || userInput === "i have finished all tools") {
+  if (userInput === "next tool" || userInput === "next_tool" || userInput === "next" || userInput === "finished" || userInput === "all done" || userInput === "completed" || userInput === "i am done" || userInput === "i have finished all tools") {
     const currentTopic = getTopic(state.currentTopic);
     if (!currentTopic || !currentTopic.modules) {
       state.stage = STAGES.MAIN_MENU;
@@ -2180,7 +2299,15 @@ const handleCompleted = async (message) => {
     if (!allModulesDone) {
       const doneCount = topicModules.filter((m) => progModules[m.id]?.completed).length;
       const totalCount = topicModules.length || 3;
-      await pacedReply(message, `📚 *Not quite yet!*\n\nYou've completed ${doneCount}/${totalCount} modules.\n\nFinish all ${totalCount} modules first, then reply *DONE* to get your certificate.\n\nReply *NEXT TOOL* to continue ➡️\nReply *MENU* for main menu 🏠`);
+      if (MORE_BUTTONS) {
+        await sendChoice(message, {
+          body: `📚 *Not quite yet!*\n\nYou've completed ${doneCount}/${totalCount} modules.\n\nFinish all ${totalCount} modules first, then you can get your certificate.`,
+          buttons: [{ id: "next_tool", title: "Next Module" }, { id: "menu", title: "Main Menu" }],
+          fallback: `📚 *Not quite yet!*\n\nYou've completed ${doneCount}/${totalCount} modules.\n\nFinish all ${totalCount} modules first, then reply *DONE* to get your certificate.\n\nReply *NEXT TOOL* to continue ➡️\nReply *MENU* for main menu 🏠`,
+        });
+      } else {
+        await pacedReply(message, `📚 *Not quite yet!*\n\nYou've completed ${doneCount}/${totalCount} modules.\n\nFinish all ${totalCount} modules first, then reply *DONE* to get your certificate.\n\nReply *NEXT TOOL* to continue ➡️\nReply *MENU* for main menu 🏠`);
+      }
       return;
     }
 
@@ -2196,7 +2323,15 @@ const handleCompleted = async (message) => {
         const score = progModules[m.id]?.quizScore || 0;
         return `• ${m.title}: ${score}/${m.questions.length}`;
       }).join("\n");
-      await pacedReply(message, `📝 *Quiz Retake Required*\n\nYou need at least *${passMark}* correct in every module before your certificate can be issued.\n\n${details}\n\n━━━━━━━━━━━━━━━━━━━━\n\nReply *RETAKE* to try the quiz again.\nReply *MENU* to go back to the main menu.`);
+      if (MORE_BUTTONS) {
+        await sendChoice(message, {
+          body: `📝 *Quiz Retake Required*\n\nYou need at least *${passMark}* correct in every module before your certificate can be issued.\n\n${details}\n\nTap *Retake Quiz* to try again.`,
+          buttons: [{ id: "retake", title: "Retake Quiz" }, { id: "menu", title: "Main Menu" }],
+          fallback: `📝 *Quiz Retake Required*\n\nYou need at least *${passMark}* correct in every module before your certificate can be issued.\n\n${details}\n\n━━━━━━━━━━━━━━━━━━━━\n\nReply *RETAKE* to try the quiz again.\nReply *MENU* to go back to the main menu.`,
+        });
+      } else {
+        await pacedReply(message, `📝 *Quiz Retake Required*\n\nYou need at least *${passMark}* correct in every module before your certificate can be issued.\n\n${details}\n\n━━━━━━━━━━━━━━━━━━━━\n\nReply *RETAKE* to try the quiz again.\nReply *MENU* to go back to the main menu.`);
+      }
       return;
     }
     
@@ -2205,7 +2340,15 @@ const handleCompleted = async (message) => {
     state.awaitingCertConfirm = true;
     state.stage = STAGES.COMPLETED;
     if (savedName) {
-      await pacedReply(message, `📝 *Almost done!*\n\nWe have your name as: *${savedName}*\n\nReply *YES* to print your certificate with this name,\nor reply with your correct FULL NAME (e.g. *John Smith*).`);
+      if (MORE_BUTTONS) {
+        await sendChoice(message, {
+          body: `📝 *Almost done!*\n\nWe have your name as: *${savedName}*\n\nTap *Yes, Use This Name* to print your certificate with this name, or type your correct FULL NAME (e.g. *John Smith*).`,
+          buttons: [{ id: "yes", title: "Yes, Use This Name" }, { id: "menu", title: "Main Menu" }],
+          fallback: `📝 *Almost done!*\n\nWe have your name as: *${savedName}*\n\nReply *YES* to print your certificate with this name,\nor reply with your correct FULL NAME (e.g. *John Smith*).`,
+        });
+      } else {
+        await pacedReply(message, `📝 *Almost done!*\n\nWe have your name as: *${savedName}*\n\nReply *YES* to print your certificate with this name,\nor reply with your correct FULL NAME (e.g. *John Smith*).`);
+      }
     } else {
       await pacedReply(message, `📝 *Certificate Request*\n\nPlease reply with your FULL NAME as you want it on the certificate.\n\nExample: *John Smith*`);
     }
@@ -2271,6 +2414,13 @@ const handleFeedback = async (message) => {
   if (userInput === "share") {
     state.stage = STAGES.COMPLETED;
     await pacedReply(message, completion.share);
+    if (MORE_BUTTONS) {
+      await sendChoice(message, {
+        body: "All done? 🏠",
+        buttons: [{ id: "menu", title: "Main Menu" }],
+        fallback: "Reply *MENU* for the main menu.",
+      });
+    }
     return;
   }
   if (userInput === "skip" || userInput === "no" || userInput === "n") {

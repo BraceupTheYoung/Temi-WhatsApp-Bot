@@ -1,7 +1,7 @@
 // Tests for the four Témí changes. Mocked WhatsApp (no network, no real token).
 // Run ONE of these (each line turns the switches on or off for that run):
 //   node test-new-changes.js                                   (switches OFF: proves nothing changed)
-//   NEXT_BUTTONS=on FAST_PACING=on NEXT_COURSE_BUTTON=on node test-new-changes.js   (switches ON)
+//   NEXT_BUTTONS=on FAST_PACING=on NEXT_COURSE_BUTTON=on MORE_BUTTONS=on node test-new-changes.js   (switches ON)
 // It works in a throwaway temp folder, so your real users_db.json is never touched.
 const fs = require("fs");
 const os = require("os");
@@ -16,12 +16,26 @@ const mkUser = (name) => ({
   email: "t@gmail.com", province: "Lagos", country: "Nigeria", community: "Urban",
   gender: "Female", age: "25-34", language: "English", jobRole: "Teacher",
 });
+const MODS = ["chatgpt", "magicschool", "eduaide"];
+const withProgress = (name, doneMods, score) => ({
+  ...mkUser(name),
+  lastTopic: "ai-tools",
+  progress: { "ai-tools": { completed: false, modules: Object.fromEntries(doneMods.map((m) => [m, { slides: [], completed: true, quizScore: score }])) } },
+});
 fs.writeFileSync(path.join(sandbox, "users_db.json"), JSON.stringify({
   "555000000001": mkUser("Next Tester"),
   "555000000002": mkUser("Course Tester"),
   "555000000003": { ...mkUser("All Done"), certificateRequests: [
     { name: "All Done", topicId: "ai-tools" }, { name: "All Done", topicId: "lesson-planning" } ] },
   "555000000004": mkUser("Cert Tester"),
+  "555000000005": mkUser("Quiz Tester"),
+  "555000000006": mkUser("Final Quiz Tester"),
+  "555000000007": withProgress("Done Tester", MODS, 5),
+  "555000000008": withProgress("Low Score", MODS, 2),
+  "555000000009": withProgress("Partial Tester", ["chatgpt"], 5),
+  "555000000010": mkUser("Topic Tester"),
+  "555000000020": withProgress("Returning Tester", ["chatgpt"], 5),
+  "555000000021": withProgress("Fail Cert", MODS, 5),
 }, null, 2));
 
 process.env.META_PHONE_ID = "1234567890";
@@ -44,12 +58,24 @@ globalThis.fetch = async (url, opts = {}) => {
   return { ok: true, status: 200, json: async () => ({ messages: [{ id: "wamid.test" }] }) };
 };
 
+// Lets a test make the certificate PDF fail on purpose (the real file is used otherwise).
+{
+  const certPath = require.resolve(path.resolve(__dirname, "certificate.js"));
+  const realCert = require(certPath);
+  require.cache[certPath].exports = {
+    ...realCert,
+    generateCertificatePDF: (...a) =>
+      globalThis.__failCert ? Promise.reject(new Error("forced failure")) : realCert.generateCertificatePDF(...a),
+  };
+}
 const bot = require(path.resolve(__dirname, "teacher-bot.js"));
+const { getTopic } = require(path.resolve(__dirname, "content-db.js"));
 Math.random = () => 0; // pauses always at their minimum (human 500ms, chunk 1200ms)
 
 const ON = process.env.NEXT_BUTTONS === "on";
 const FAST = process.env.FAST_PACING === "on";
 const COURSE = process.env.NEXT_COURSE_BUTTON === "on";
+const MORE = process.env.MORE_BUTTONS === "on";
 
 const to = (id, from = 0) => graphCalls.slice(from).filter((c) => c.body && c.body.to === id);
 const lastBody = (id) => {
@@ -129,7 +155,7 @@ const say = (id, body, rawType = "text") =>
     mark = graphCalls.length;
     await bot.sendSlide({ from: u }, st, withAudio);
     assert.strictEqual(to(u, mark)[0].body.type, "text");
-    assert.match(lastBody(u), /Tap \*Next\* when you are ready\./);
+    assert.match(lastBody(u), /Tap \*Next\* when you are ready, or type NEXT/);
   }
   console.log("  ok: Next button");
 
@@ -168,8 +194,11 @@ const say = (id, body, rawType = "text") =>
     const d = "555000000003";
     Object.assign(bot.getUserState(d), { stage: S.AWAITING_FEEDBACK, currentTopic: "lesson-planning" });
     await say(d, "skip");
-    assert.strictEqual(lastInteractive(d).type, "cta_url");
-    assert.strictEqual(lastInteractive(d).action.parameters.url, "https://example.org/courses");
+    const ixs = to(d).filter((x) => x.body.type === "interactive").map((x) => x.body.interactive);
+    const link = ixs.find((x) => x.type === "cta_url");
+    assert.ok(link, "finished every course: website link is sent");
+    assert.strictEqual(link.action.parameters.url, "https://example.org/courses");
+    assert.ok(ixs.indexOf(link) < ixs.length - 1 && ixs[ixs.length - 1].type !== "cta_url", "...and the main menu follows it");
   }
   console.log("  ok: next course button");
 
@@ -189,6 +218,147 @@ const say = (id, body, rawType = "text") =>
   assert.ok(to(k4, mark).some((x) => x.body.type === "document"), "certificate PDF goes out in the chat");
   console.log("  ok: certificate wording");
 
-  console.log(`✅ ALL PASSED  (FAST_PACING=${FAST ? "on" : "off"}, NEXT_BUTTONS=${ON ? "on" : "off"}, NEXT_COURSE_BUTTON=${COURSE ? "on" : "off"})`);
+
+  // ---------- Quiz slides: the last step of every module offers the quiz, never "Next"
+  const idsOf = (ix) => (ix && ix.action && ix.action.buttons ? ix.action.buttons.map((b) => b.reply.id) : []);
+  // Everything a teacher can read: text, button bodies, and the captions under images, videos and documents.
+  const allText = (id, from) => to(id, from).map((x) => x.body.type === "text" ? x.body.text.body
+    : x.body.type === "interactive" ? x.body.interactive.body.text
+    : (x.body[x.body.type] && x.body[x.body.type].caption) || "").join("\n");
+  const q1 = "555000000005";
+  const q1s = bot.getUserState(q1);
+  const lp1 = getTopic("lesson-planning").modules[0];
+  Object.assign(q1s, { stage: S.LEARNING, currentTopic: "lesson-planning", currentModule: lp1, currentSlide: lp1.slides.length - 1 });
+  mark = graphCalls.length;
+  await bot.sendSlide({ from: q1 }, q1s, lp1.slides[lp1.slides.length - 1]);
+  if (ON) {
+    assert.deepStrictEqual(idsOf(lastInteractive(q1)), ["quiz", "menu"], "last Lesson Planning step offers the quiz");
+    assert.ok(!/Reply QUIZ|Reply MENU/.test(allText(q1, mark)), "no typed QUIZ or MENU lines beside the buttons");
+    await say(q1, "quiz", "interactive");
+    assert.strictEqual(bot.getUserState(q1).stage, S.QUIZ, "tapping Take The Quiz starts the quiz");
+  } else {
+    assert.ok(/Reply QUIZ/.test(allText(q1, mark)), "switch off: typed text exactly as before");
+  }
+  const cg = getTopic("ai-tools").modules[0];
+  Object.assign(q1s, { stage: S.LEARNING, currentTopic: "ai-tools", currentModule: cg, currentSlide: 6 });
+  mark = graphCalls.length;
+  await bot.sendSlide({ from: q1 }, q1s, cg.slides[6]);
+  if (ON) {
+    assert.deepStrictEqual(idsOf(lastInteractive(q1)), ["next|chatgpt|6", "menu"], "step before the quiz intro is a plain Next");
+    assert.ok(!/Reply \*QUIZ\*|Reply \*MENU\*/.test(allText(q1, mark)), "no typed QUIZ line left beside the Next button");
+  }
+  mark = graphCalls.length;
+  await bot.sendSlide({ from: q1 }, q1s, cg.slides[7]);
+  assert.deepStrictEqual(idsOf(lastInteractive(q1)), ["quiz", "menu"], "quiz intro slide keeps its buttons");
+  console.log("  ok: quiz slides");
+
+  // ---------- Change 5: buttons on the remaining typed screens (MORE_BUTTONS)
+  const kind = MORE ? "interactive" : "text";
+  const finishQuiz = async (id, mod, topicId) => {
+    const stq = bot.getUserState(id);
+    Object.assign(stq, { stage: S.QUIZ, currentTopic: topicId, currentModule: mod,
+      currentQuizQuestion: mod.questions.length - 1, quizAnswers: mod.questions.slice(1).map(() => true) });
+    const m = graphCalls.length;
+    await say(id, "1");
+    return m;
+  };
+  let m0 = await finishQuiz(q1, cg, "ai-tools");                   // first module quiz result
+  if (MORE) {
+    assert.deepStrictEqual(idsOf(lastInteractive(q1)), ["next_tool", "menu"]);
+    assert.ok(!/Reply \*NEXT TOOL\*|Reply \*MENU\*/.test(allText(q1, m0)), "typed lines are gone from the result card");
+    await say(q1, "next_tool", "interactive");
+    assert.strictEqual(bot.getUserState(q1).currentModule.id, "magicschool", "Next Module button moves to module 2");
+    assert.strictEqual(bot.getUserState(q1).stage, S.LEARNING);
+  } else {
+    assert.ok(/Reply \*NEXT TOOL\*/.test(allText(q1, m0)), "switch off: typed prompt as before");
+  }
+  const q2 = "555000000006";                                       // last module quiz result
+  m0 = await finishQuiz(q2, getTopic("ai-tools").modules[2], "ai-tools");
+  if (MORE) assert.deepStrictEqual(idsOf(lastInteractive(q2)), ["done", "menu"]);
+  else assert.ok(/Reply \*DONE\*/.test(allText(q2, m0)));
+
+  const dn = "555000000007";                                       // DONE -> name check -> certificate -> feedback -> skip
+  Object.assign(bot.getUserState(dn), { stage: S.COMPLETED, currentTopic: "ai-tools", currentModule: getTopic("ai-tools").modules[2] });
+  await say(dn, "done", kind);
+  if (MORE) assert.deepStrictEqual(idsOf(lastInteractive(dn)), ["yes", "menu"]);
+  else assert.match(lastBody(dn), /Reply \*YES\*/);
+  mark = graphCalls.length;
+  await say(dn, "yes", kind);
+  assert.ok(to(dn, mark).some((x) => x.body.type === "document"), "certificate PDF is sent");
+  assert.strictEqual(bot.getUserState(dn).stage, S.AWAITING_FEEDBACK);
+  const cta = to(dn, mark).find((x) => x.body.type === "interactive" && x.body.interactive.type === "cta_url");
+  assert.ok(cta, "feedback link button is still sent");
+  if (MORE) {
+    assert.ok(!/SKIP|SHARE/.test(cta.body.interactive.body.text), "no typed SKIP or SHARE next to the link");
+    assert.deepStrictEqual(idsOf(lastInteractive(dn)), ["skip", "share", "menu"]);
+  } else {
+    assert.match(cta.body.interactive.body.text, /type \*SKIP\* to skip/i);
+  }
+  await say(dn, "skip", kind);
+  if (COURSE) assert.deepStrictEqual(idsOf(lastInteractive(dn)), ["lesson-planning", "menu"]);
+  const sh = "555000000006";                                       // Share button after the certificate
+  Object.assign(bot.getUserState(sh), { stage: S.AWAITING_FEEDBACK, currentTopic: "ai-tools" });
+  await say(sh, "share", kind);
+  assert.strictEqual(bot.getUserState(sh).stage, S.COMPLETED);
+  if (MORE) assert.deepStrictEqual(idsOf(lastInteractive(sh)), ["menu"], "after Share there is still a way back to the menu");
+
+  const lo = "555000000008";                                       // below the pass mark
+  Object.assign(bot.getUserState(lo), { stage: S.COMPLETED, currentTopic: "ai-tools" });
+  await say(lo, "done", kind);
+  if (MORE) assert.deepStrictEqual(idsOf(lastInteractive(lo)), ["retake", "menu"]);
+  else assert.match(lastBody(lo), /Reply \*RETAKE\*/);
+
+  const pt = "555000000009";                                       // not every module finished
+  Object.assign(bot.getUserState(pt), { stage: S.COMPLETED, currentTopic: "ai-tools" });
+  await say(pt, "done", kind);
+  if (MORE) assert.deepStrictEqual(idsOf(lastInteractive(pt)), ["next_tool", "menu"]);
+  else assert.match(lastBody(pt), /Reply \*NEXT TOOL\*/);
+
+  const fc = "555000000021";                                       // certificate fails, then retry works
+  Object.assign(bot.getUserState(fc), { stage: S.COMPLETED, currentTopic: "ai-tools", awaitingCertConfirm: true });
+  globalThis.__failCert = true;
+  await say(fc, "yes", kind);
+  globalThis.__failCert = false;
+  assert.strictEqual(bot.getUserState(fc).stage, S.COMPLETED, "stays on the certificate step after a failure");
+  if (MORE) assert.deepStrictEqual(idsOf(lastInteractive(fc)), ["done", "menu"]);
+  else assert.match(lastBody(fc), /reply \*DONE\* to try again/i);
+  await say(fc, "done", kind);
+  if (MORE) assert.deepStrictEqual(idsOf(lastInteractive(fc)), ["yes", "menu"], "Try Again gets back to the name check");
+
+  const tp = "555000000010";                                       // topic intro: Start Course / Main Menu
+  Object.assign(bot.getUserState(tp), { stage: S.MAIN_MENU });
+  mark = graphCalls.length;
+  await say(tp, "lesson-planning", "interactive");
+  if (MORE) {
+    assert.deepStrictEqual(idsOf(lastInteractive(tp)), ["start", "menu"]);
+    assert.ok(!/Reply with \*1\* to start/.test(allText(tp, mark)), "typed 1 or 2 line is gone");
+    await say(tp, "start", "interactive");
+    assert.strictEqual(bot.getUserState(tp).stage, S.LEARNING, "Start Course begins the first lesson");
+  } else {
+    assert.match(lastBody(tp), /Reply with \*1\* to start/);
+  }
+
+  const rt = "555000000020";                                       // welcome-back card: Continue / Main Menu
+  mark = graphCalls.length;
+  await say(rt, "hello temi");
+  if (MORE) {
+    assert.deepStrictEqual(idsOf(lastInteractive(rt)), ["continue", "menu"]);
+    assert.ok(!/Reply CONTINUE/.test(allText(rt, mark)));
+    mark = graphCalls.length;
+    await say(rt, "continue", "interactive");
+    assert.ok(!/expired|recognise/.test(allText(rt, mark)), "Continue button is accepted on the welcome-back card");
+    assert.notStrictEqual(bot.getUserState(rt).stage, S.WELCOME);
+  } else {
+    assert.match(lastBody(rt), /Reply CONTINUE/);
+  }
+
+  Object.assign(bot.getUserState(tp), { stage: S.MAIN_MENU });    // old buttons are refused politely
+  for (const id of ["skip", "yes", "done", "start", "retake", "share", "next_tool"]) {
+    await say(tp, id, "interactive");
+    assert.strictEqual(lastBody(tp), "That option has expired, please choose from the latest menu.", `old "${id}" button is refused`);
+  }
+  console.log(`  ok: more buttons (${MORE ? "on" : "off: typed prompts unchanged"})`);
+
+  console.log(`✅ ALL PASSED  (FAST_PACING=${FAST ? "on" : "off"}, NEXT_BUTTONS=${ON ? "on" : "off"}, NEXT_COURSE_BUTTON=${COURSE ? "on" : "off"}, MORE_BUTTONS=${MORE ? "on" : "off"})`);
   process.exit(0);
 })().catch((e) => { console.error("❌ FAILED:", e); process.exit(1); });
