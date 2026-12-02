@@ -1384,8 +1384,8 @@ const offerNextCourse = async (message, { leadText = "" } = {}) => {
     }
     if (MORE_COURSES_URL) {
       await sendCtaUrlTo(userId, {
-        body: withLeadText(leadText, "You have finished every course on Témí so far. 🎉\n\nMore courses are on our website."),
-        displayText: "See More Courses",
+        body: withLeadText(leadText, "You have finished every course on Témí so far. 🎉\n\nWe do not have other courses yet. Visit our website to see what is new."),
+        displayText: "Visit Our Website",
         url: MORE_COURSES_URL,
       });
       // The link button cannot carry a Main Menu button, so the menu follows.
@@ -1749,7 +1749,7 @@ const stripTypedNextPrompt = (text) =>
   String(text || "")
     .split("\n")
     .map((line) => {
-      const cut = line.replace(/\s*\|?\s*(?:Reply|Type|Send)\s+\*?(?:NEXT(?!\s*\*?TOOL)|QUIZ|MENU)\b.*$/i, "");
+      const cut = line.replace(/\s*\|?\s*(?:Reply|Type|Send)\s+\*?(?:NEXT(?!\s*\*?TOOL)|QUIZ|MENU)\*?(?![A-Za-z])(?!\s+(?:steps?|questions?|ideas?|me)\b).*$/, "");
       return cut === line ? line : (cut.trim() === "" ? null : cut);
     })
     .filter((line) => line !== null)
@@ -2357,6 +2357,14 @@ const handleCompleted = async (message) => {
   
   // Handle retake quiz
   if (userInput === "retake" || userInput === "retry") {
+    // Retake the first module that is still below the pass mark, not simply
+    // the module the teacher happens to be on.
+    const retakeTopicId = state.currentTopic || usersDB[userId]?.lastTopic || "ai-tools";
+    const retakeTopic = getTopic(retakeTopicId);
+    const retakePassMark = ({ "ai-tools": 4, "lesson-planning": 5 })[retakeTopicId] || 4;
+    const retakeProgress = usersDB[userId]?.progress?.[retakeTopicId]?.modules || {};
+    const failedModule = retakeTopic?.modules?.find((m) => (retakeProgress[m.id]?.quizScore || 0) < retakePassMark);
+    if (failedModule) state.currentModule = failedModule;
     if (state.currentModule) {
       state.currentQuizQuestion = 0;
       state.quizAnswers = [];
