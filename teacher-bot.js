@@ -2095,10 +2095,15 @@ const handleQuiz = async (message) => {
     const _isFinalModule = _quizModules.length > 0
       ? _quizModules[_quizModules.length - 1].id === module.id
       : module.id === "eduaide";
+    // After a retake every module may already be done. Then the next step is the
+    // certificate (which lists anything still below the pass mark), not another module.
+    const _doneModules = usersDB[userId]?.progress?.[state.currentTopic]?.modules || {};
+    const _everyModuleDone = _quizModules.length > 0 && _quizModules.every((m) => m.id === module.id || _doneModules[m.id]?.completed);
+    const _showCertificateNext = _isFinalModule || _everyModuleDone;
     if (MORE_BUTTONS) {
       // Buttons follow the result card, so no typed "Reply ..." lines here.
       finalMessage = finalMessage.replace(/\n\n━+\n\n$/, "");
-    } else if (_isFinalModule) {
+    } else if (_showCertificateNext) {
       finalMessage += `Reply *DONE* to see your certificate.\n`;
       finalMessage += `Reply *MENU* to go back to the main menu.`;
     } else {
@@ -2147,7 +2152,7 @@ const handleQuiz = async (message) => {
     }
 
     if (MORE_BUTTONS) {
-      await sendChoice(message, _isFinalModule
+      await sendChoice(message, _showCertificateNext
         ? {
             body: "You have completed every module! 🎓\n\nTap *Get Certificate* to receive your certificate.",
             buttons: [{ id: "done", title: "Get Certificate" }, { id: "menu", title: "Main Menu" }],
