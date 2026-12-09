@@ -129,6 +129,25 @@ const say = (id, body, rawType = "text") =>
   if (MORE) check("S4 module 1 redone, modules 2 and 3 not started: buttons", ids(lastInteractive(u4)), ["next_tool", "menu"]);
   else assert.ok(/NEXT TOOL/.test(lastBody(u4)), "S4 typed: NEXT TOOL prompt");
 
+  // S5: stale saved marks. Every module already shows as completed from earlier testing,
+  // but the teacher is on a NORMAL pass through module 1. They must get Next Module.
+  const u5 = "555000000021";
+  Object.assign(bot.getUserState(u5), { stage: S.LEARNING, currentTopic: "ai-tools", currentModule: topic.modules[0], currentSlide: 0, quizAnswers: [] });
+  await say(u5, "quiz");
+  await answerAll(u5, topic.modules[0]);
+  if (MORE) check("S5 normal pass with stale completed marks: buttons", ids(lastInteractive(u5)), ["next_tool", "menu"]);
+  else assert.ok(/NEXT TOOL/.test(lastBody(u5)), "S5 typed: NEXT TOOL prompt");
+
+  // S6: a retake was started and abandoned. A later normal quiz must not inherit it.
+  const u6 = "555000000008";
+  Object.assign(bot.getUserState(u6), { stage: S.COMPLETED, currentTopic: "ai-tools", currentModule: topic.modules[2] });
+  await say(u6, "retake");
+  Object.assign(bot.getUserState(u6), { stage: S.LEARNING, currentModule: topic.modules[0], currentSlide: 0, quizAnswers: [] });
+  await say(u6, "quiz");
+  await answerAll(u6, topic.modules[0]);
+  if (MORE) check("S6 normal quiz after an abandoned retake: buttons", ids(lastInteractive(u6)), ["next_tool", "menu"]);
+  else assert.ok(/NEXT TOOL/.test(lastBody(u6)), "S6 typed: NEXT TOOL prompt");
+
   if (results.includes(false)) { console.log("❌ FAILED"); process.exit(1); }
   console.log("✅ RESULT SCREEN TEST PASSED (MORE_BUTTONS=" + (MORE ? "on" : "off") + ")");
   process.exit(0);
