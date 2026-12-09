@@ -1897,6 +1897,7 @@ const startModuleQuiz = async (message, state, module) => {
   const userId = message.from;
   state.currentQuizQuestion = 0;
   state.quizAnswers = [];
+  state.inRetake = false; // a normal quiz start is never a retake
   state.stage = STAGES.QUIZ;
   if (usersDB[userId] && module) {
     usersDB[userId].quizState = {
@@ -2095,11 +2096,14 @@ const handleQuiz = async (message) => {
     const _isFinalModule = _quizModules.length > 0
       ? _quizModules[_quizModules.length - 1].id === module.id
       : module.id === "eduaide";
-    // After a retake every module may already be done. Then the next step is the
+    // After a RETAKE, when every module is already done, the next step is the
     // certificate (which lists anything still below the pass mark), not another module.
+    // A normal first run through the course is never affected.
     const _doneModules = usersDB[userId]?.progress?.[state.currentTopic]?.modules || {};
     const _everyModuleDone = _quizModules.length > 0 && _quizModules.every((m) => m.id === module.id || _doneModules[m.id]?.completed);
-    const _showCertificateNext = _isFinalModule || _everyModuleDone;
+    const _wasRetake = Boolean(state.inRetake);
+    state.inRetake = false;
+    const _showCertificateNext = _isFinalModule || (_wasRetake && _everyModuleDone);
     if (MORE_BUTTONS) {
       // Buttons follow the result card, so no typed "Reply ..." lines here.
       finalMessage = finalMessage.replace(/\n\n━+\n\n$/, "");
@@ -2374,6 +2378,7 @@ const handleCompleted = async (message) => {
       state.currentQuizQuestion = 0;
       state.quizAnswers = [];
       state.stage = STAGES.QUIZ;
+      state.inRetake = true; // the result screen then goes back to the certificate, not to the next lesson
       // FIX 3 — persist quiz position for resume.
       if (usersDB[userId]) {
         usersDB[userId].quizState = { inQuiz: true, topicId: state.currentTopic || "ai-tools", moduleId: state.currentModule.id, questionIndex: 0 };
