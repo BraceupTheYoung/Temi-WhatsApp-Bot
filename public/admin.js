@@ -92,6 +92,8 @@ async function loadStats() {
       bd("Country", s.byCountry) + bd("State", s.byProvince) + bd("Gender", s.byGender) + bd("Age", s.byAge) + bd("Community", s.byCommunity) + "</div>";
   }
   drawBreakdownCharts(s);
+    renderGender(s.byGender);
+    renderStates(s.byProvince);
 }
 
 // Clean, professional palette (cycled when slices exceed it).
@@ -120,6 +122,47 @@ function drawBreakdownCharts(s) {
   drawPie("chGender", s.byGender);
   drawPie("chAge", s.byAge);
   drawPie("chCommunity", s.byCommunity);
+}
+const NG_STATES = ["Abia","Adamawa","Akwa Ibom","Anambra","Bauchi","Bayelsa","Benue","Borno","Cross River","Delta","Ebonyi","Edo","Ekiti","Enugu","Gombe","Imo","Jigawa","Kaduna","Kano","Katsina","Kebbi","Kogi","Kwara","Lagos","Nasarawa","Niger","Ogun","Ondo","Osun","Oyo","Plateau","Rivers","Sokoto","Taraba","Yobe","Zamfara","FCT"];
+// "Lagos State", "lagos" and "LAGOS" all become "lagos"
+const stateKey = (s) => String(s ?? "").toLowerCase().replace(/[^a-z]/g, "").replace(/state$/, "");
+const STATE_NAMES = new Map(NG_STATES.map((n) => [stateKey(n), n]));
+["Abuja", "FCT Abuja", "Abuja FCT", "Federal Capital Territory"].forEach((n) => STATE_NAMES.set(stateKey(n), "FCT"));
+STATE_NAMES.set("nassarawa", "Nasarawa");
+const isBlank = (s) => /^(unknown|not provided|not specified|none|n\/a|-|—)?$/i.test(String(s ?? "").trim());
+
+function renderGender(arr) {
+  if (!$("genderCards")) return;
+  const totals = { "Female": 0, "Male": 0, "Prefer not to say": 0 };
+  let missing = 0;
+  (arr || []).forEach(({ name, count }) => {
+    const key = Object.keys(totals).find((k) => k.toLowerCase() === String(name).trim().toLowerCase());
+    if (key) totals[key] += count; else missing += count;
+  });
+  const answered = Object.values(totals).reduce((a, b) => a + b, 0);
+  $("genderCards").innerHTML = Object.entries(totals).map(([label, n]) => {
+    const pct = answered ? Math.round((n / answered) * 1000) / 10 : 0;
+    return `<div class="card"><div class="n">${pct}%</div><div class="l">${label} (${n})</div></div>`;
+  }).join("");
+  $("genderNote").textContent = `Based on ${answered} users who answered.` + (missing ? ` Not provided: ${missing}.` : "");
+}
+
+function renderStates(arr) {
+  if (!$("stateRows")) return;
+  const totals = new Map();
+  const unclear = [];
+  let other = 0, missing = 0;
+  (arr || []).forEach(({ name, count }) => {
+    const state = STATE_NAMES.get(stateKey(name));
+    if (state) totals.set(state, (totals.get(state) || 0) + count);
+    else if (isBlank(name)) missing += count;
+    else { other += count; unclear.push(`${name} (${count})`); }
+  });
+  const rows = [...totals].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([s, n]) => `<tr><td>${esc(s)}</td><td>${n}</td></tr>`);
+  if (other) rows.push(`<tr><td>Other or unclear<br><span class="muted">${esc(unclear.join(", "))}</span></td><td>${other}</td></tr>`);
+  if (missing) rows.push(`<tr><td>Not provided</td><td>${missing}</td></tr>`);
+  $("stateRows").innerHTML = rows.join("") || `<tr><td colspan="2" class="muted">No data yet.</td></tr>`;
 }
 
 // Compact per-course indicator for the users table.

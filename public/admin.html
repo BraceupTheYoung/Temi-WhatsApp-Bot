@@ -96,6 +96,20 @@
 
     <div id="dashView" class="hidden">
       <div class="cards" id="statCards"></div>
+            <div class="panel">
+        <b style="font-size:13px;color:#075e54">GENDER</b>
+        <div class="cards" id="genderCards" style="margin:10px 0 8px"></div>
+        <div class="muted" style="font-size:12px" id="genderNote"></div>
+      </div>
+      <div class="panel">
+        <b style="font-size:13px;color:#075e54">USERS BY STATE</b>
+        <div style="max-height:320px;overflow:auto;margin-top:8px">
+          <table>
+            <thead><tr><th>State</th><th>Users</th></tr></thead>
+            <tbody id="stateRows"></tbody>
+          </table>
+        </div>
+      </div>
       <div class="panel">
         <div class="filters">
           <input type="search" id="fSearch" placeholder="Search name, email, state…">
