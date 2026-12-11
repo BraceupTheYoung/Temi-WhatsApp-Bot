@@ -8,18 +8,18 @@ Témí is a WhatsApp training bot for teachers, run by the Brace Up The Young Fo
 - Two courses: **AI Tools for Teachers** (ChatGPT, Magic School AI, Edu Aide) and **Using AI to Write Lesson Plans & Notes** (3 modules).
 - Slides with optional audio, per-module quizzes with feedback, progress resume (`CONTINUE`), and skip/retake handling.
 - Pass marks: 4 of 7 for AI Tools and 5 of 7 for Lesson Planning. A teacher can move through every module, and the pass mark is checked when they ask for the certificate (`DONE`). Any module still below the pass mark is listed with a **Retake Quiz** option.
-- **Retake Quiz** opens the first module that is still below the pass mark. The certificate step lists every module still below the pass mark, and the certificate is issued only when none is. A normal first pass through the course always offers **Next Module**.
+- **Retake Quiz** opens the first module that is still below the pass mark. The certificate step lists every module still below the pass mark, and the certificate is issued only when none is. After a retake, the result screen offers **Get Certificate**, and the certificate step then lists any module that is still below the pass mark. A normal first pass through the course always offers **Next Module**.
 - Tap buttons (WhatsApp interactive messages): **Next** and **Main Menu** on lesson steps, **Take The Quiz**, **Next Module**, **Get Certificate**, **Retake Quiz**, **Yes, Use This Name**, **Skip**, **Share**, **Start Course** and **Continue**. Typing the matching word (`NEXT`, `QUIZ`, `DONE`, `RETAKE` and so on) always still works, and if WhatsApp refuses a button message the bot sends the typed version instead. Buttons are controlled by the feature switches below.
 - Old buttons are handled safely: a quick double tap on **Next** is ignored, and a tap on a button from an earlier step gets a short note and does not skip a lesson.
 - Automatic certificate generation (PDF) delivered in chat after name confirmation. The certificate is not emailed and is never sent manually. If generation fails, the teacher is told and can reply `DONE` to try again.
 - After a course, a button offers the next course. When every course is done, the teacher gets a **Visit Our Website** link (`MORE_COURSES_URL`) followed by the main menu.
 - Feedback prompt with Google Form link and in-chat feedback capture.
-- Admin dashboard with registration stats, user search and CSV export.
+- Admin dashboard with registration stats (including gender percentages and a count of users per state), user search and CSV export.
 - Dedupe of retried webhook deliveries, per-user and global serial send queues, and pacing tuned to avoid Meta error `131056`.
 
 ## Requirements
 
-- Node.js 22 (see `Dockerfile`) and npm.
+- Node.js 20 or newer and npm. Production runs Node.js 20.20.2. The `Dockerfile` sets the version used for Docker builds.
 - A Meta Business app with WhatsApp Cloud API access: phone number ID, access token, verify token, and a public HTTPS webhook URL.
 
 ## Setup
